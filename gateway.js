@@ -78,11 +78,16 @@ function segFileName(url) {
 }
 
 /* ---------------- 上游请求 ---------------- */
-function requestUpstream(url, headers, onResponse, onError, redirects) {
+function requestUpstream(url, headers, onResponse, onError, redirects, noReferer) {
   let u;
   try { u = new URL(url); } catch (e) { return onError(e); }
   const mod = u.protocol === 'https:' ? https : http;
   const lib = u.protocol === 'https:' ? agentHttps : agentHttp;
+  const base = {
+    'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120 Safari/537.36',
+    'Accept': '*/*'
+  };
+  if (!noReferer) base['Referer'] = u.origin + '/';
   const req = mod.request({
     protocol: u.protocol,
     hostname: u.hostname,
@@ -90,17 +95,13 @@ function requestUpstream(url, headers, onResponse, onError, redirects) {
     path: u.pathname + u.search,
     method: 'GET',
     agent: lib,
-    headers: Object.assign({
-      'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120 Safari/537.36',
-      'Referer': u.origin + '/',
-      'Accept': '*/*'
-    }, headers || {})
+    headers: Object.assign(base, headers || {})
   }, function (res) {
     const code = res.statusCode || 0;
     if (code >= 300 && code < 400 && res.headers.location && (redirects || 0) < 3) {
       res.resume();
       const next = new URL(res.headers.location, u).href;
-      return requestUpstream(next, headers, onResponse, onError, (redirects || 0) + 1);
+      return requestUpstream(next, headers, onResponse, onError, (redirects || 0) + 1, noReferer);
     }
     onResponse(res, u);
   });
@@ -144,6 +145,80 @@ function rewritePlaylist(body, baseUrl) {
     out = lines.join('\n');
   }
   return { body: out, changed: changed };
+}
+
+/* ---------------- 图片缓存（海报） ---------------- */
+const IMG_RE = /\.(jpe?g|png|webp|gif|avif|bmp)(\?|$)/i;
+
+function serveImage(req, res, url) {
+  const file = segFileName(url);
+  const full = path.join(CACHE_DIR, file);
+
+  if (cacheIndex.has(file) && fs.existsSync(full)) {
+    const info = cacheIndex.get(file);
+    stats.hit++;
+    touch(file);
+    res.writeHead(200, {
+      'Content-Type': info.type || guessImageType(url),
+      'Content-Length': info.size,
+      'Cache-Control': 'public, max-age=604800',
+      'X-Img-Cache': 'HIT'
+    });
+    fs.createReadStream(full).pipe(res);
+    return;
+  }
+
+  requestUpstream(url, {}, function (up) {
+    if (up.statusCode !== 200) {
+      up.resume();
+      return proxyToNext(req, res);   // 直取失败就回落到 Next 代理，保证能显示
+    }
+    stats.miss++;
+    const type = up.headers['content-type'] || guessImageType(url);
+    const headersOut = {
+      'Content-Type': type,
+      'Cache-Control': 'public, max-age=604800',
+      'X-Img-Cache': 'MISS'
+    };
+    if (up.headers['content-length']) headersOut['Content-Length'] = up.headers['content-length'];
+    res.writeHead(200, headersOut);
+
+    let tmp = full + '.' + process.pid + '.tmp';
+    let ws = null;
+    let size = 0;
+    try {
+      fs.mkdirSync(CACHE_DIR, { recursive: true });
+      ws = fs.createWriteStream(tmp);
+      ws.on('error', function () { ws = null; });
+    } catch (e) { ws = null; }
+
+    up.on('data', function (chunk) {
+      size += chunk.length;
+      if (ws) { try { ws.write(chunk); } catch (e) { ws = null; } }
+    });
+    up.on('end', function () {
+      if (!ws) return;
+      ws.end(function () {
+        try {
+          fs.renameSync(tmp, full);
+          cacheIndex.set(file, { size: size, mtime: Date.now(), type: type });
+          cacheBytes += size;
+          evictIfNeeded();
+        } catch (e) {}
+      });
+    });
+    up.pipe(res);
+  }, function () {
+    proxyToNext(req, res);
+  }, 0, true);
+}
+
+function guessImageType(url) {
+  if (/\.webp(\?|$)/i.test(url)) return 'image/webp';
+  if (/\.png(\?|$)/i.test(url)) return 'image/png';
+  if (/\.gif(\?|$)/i.test(url)) return 'image/gif';
+  if (/\.avif(\?|$)/i.test(url)) return 'image/avif';
+  return 'image/jpeg';
 }
 
 /* ---------------- 分片服务 ---------------- */
@@ -417,6 +492,7 @@ function createServer() {
     if (u.pathname.indexOf('/api/proxy') === 0) {
       decoded = u.searchParams.get('url') || '';
     }
+    if (decoded && IMG_RE.test(decoded)) return serveImage(req, res, decoded);
     const pl = isPlaylistRequest(u.pathname, decoded);
     if (pl) return handlePlaylist(req, res, decoded, u);
 
