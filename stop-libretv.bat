@@ -1,0 +1,3 @@
+@echo off
+powershell -NoProfile -ExecutionPolicy Bypass -Command "$c=Get-NetTCPConnection -LocalPort 8080 -State Listen -ErrorAction SilentlyContinue; if($c){ $c | ForEach-Object { try{ Stop-Process -Id $_.OwningProcess -Force -ErrorAction Stop; Write-Host ('stopped pid ' + $_.OwningProcess) }catch{ Write-Host ('cannot stop pid ' + $_.OwningProcess) } } } else { Write-Host 'LibreTV is not running (port 8080 free).' }"
+timeout /t 3 /nobreak >nul

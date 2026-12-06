@@ -1,0 +1,19 @@
+{
+  "name": "我的源列表",
+  "version": 2,
+  "sources": [
+    {
+      "name": "示例点播源",
+      "url": "https://example.com/api.php/provide/vod",
+      "detail": "https://example.com",
+      "isAdult": false
+    }
+  ],
+  "liveSources": [
+    {
+      "name": "示例直播源",
+      "url": "https://example.com/list.m3u",
+      "epg": "https://example.com/epg.xml.gz"
+    }
+  ]
+}
