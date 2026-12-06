@@ -12,7 +12,8 @@ const { execSync } = require('child_process');
 const ROOT = __dirname;
 
 const PUBLIC_PORT = parseInt(process.env.PORT, 10) || 3000;
-const INTERNAL_PORT = parseInt(process.env.INTERNAL_PORT, 10) || 3111;
+// 内部端口按对外端口派生，避免同时跑两个实例时互相串到对方的 Next
+const INTERNAL_PORT = parseInt(process.env.INTERNAL_PORT, 10) || (3100 + (PUBLIC_PORT % 100));
 process.env.INTERNAL_PORT = String(INTERNAL_PORT);
 
 let gateway = null;
