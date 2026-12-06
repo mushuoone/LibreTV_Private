@@ -60,7 +60,7 @@ const DOH_MAX_IPS = envInt('DOH_MAX_IPS', 6, 1);
 // 默认 2.5 s（比原来的 25 s 快 10 倍），只追国内源可下调到 1500
 const UPSTREAM_CONNECT_TIMEOUT = envInt('UPSTREAM_CONNECT_TIMEOUT_MS', 2500, 200);
 
-const ipCache = new Map();     // host -> { ip, family, expiresAt, via, rtt }
+const rankCache = new Map();   // host -> { list: [{ ip, rank, ms }], expiresAt }
 const dohCache = new Map();    // host -> { ips, expiresAt }
 const bannedIp = new Map();    // host -> Map(ip -> 解禁时间)：建连失败过的 IP 先避开
 const ipUsed = new Map();      // host -> 本次实际使用的 IP（失败时用于拉黑）
@@ -81,7 +81,6 @@ function isBanned(host, ip) {
 function banCurrent(host) {
   const ip = ipUsed.get(host);
   ipUsed.delete(host);
-  ipCache.delete(host);
   if (!ip) return false;
   let m = bannedIp.get(host);
   if (!m) { m = new Map(); bannedIp.set(host, m); }
@@ -133,9 +132,18 @@ function lookupSystem(host, cb) {
 }
 
 function pickIp(host, cb) {
-  const hit = ipCache.get(host);
-  if (hit && hit.expiresAt > Date.now()) return cb(null, hit);
-  // 系统 DNS 与 DoH 一起做候选：校园 DNS 能解析的（豆邮等）不劣化，解析不了的由 DoH 补上
+  // 排名缓存：一次探测把候选按「TLS 握手快 → TCP 可达 → 不可用」排好，
+  // 之后失败重试直接取下一个，不用再花 2 s 重新探测
+  const ranked = rankCache.get(host);
+  if (ranked && ranked.expiresAt > Date.now()) {
+    const next = ranked.list.filter(function (x) { return !isBanned(host, x.ip); })[0];
+    if (next) {
+      lastPick = host + ' -> ' + next.ip + ' (' + (next.rank === 0 ? 'TLS ' : 'TCP ') + next.ms + 'ms/缓存)';
+      return cb(null, { ip: next.ip, family: net.isIPv6(next.ip) ? 6 : 4, via: 'rank', rtt: next.ms });
+    }
+    rankCache.delete(host);   // 候选都被拉黑了，重新探测
+  }
+  // 系统 DNS 与 DoH 一起做候选：校园 DNS 能解析的不劣化，解析不了的由 DoH 补上
   let sysIp = null;
   let pendingSrc = 2;
   let dohIps = [];
@@ -151,25 +159,23 @@ function pickIp(host, cb) {
     }
     if (!cand.length) { dnsStats.fallback++; return cb(new Error('dns failed')); }
     let left = cand.length;
-    let winner = null;
+    const list = [];
     cand.forEach(function (ip) {
       probeIp(ip, host, function (rank) {
-        if (rank && (!winner || rank.rank < winner.rank || (rank.rank === winner.rank && rank.ms < winner.ms))) {
-          winner = { ip: ip, rank: rank.rank, ms: rank.ms };
-        }
+        if (rank) list.push({ ip: ip, rank: rank.rank, ms: rank.ms });
         if (--left > 0) return;
-        if (!winner) {
+        if (!list.length) {
           dnsStats.probeFail++;
-          const rec = { ip: cand[0], family: 4, expiresAt: Date.now() + DOH_FAIL_TTL, via: 'noprobe' };
-          ipCache.set(host, rec);
-          return cb(null, rec);
+          const fallbackList = [{ ip: cand[0], rank: 2, ms: 0 }];
+          rankCache.set(host, { list: fallbackList, expiresAt: Date.now() + DOH_FAIL_TTL });
+          return cb(null, { ip: cand[0], family: 4, via: 'noprobe' });
         }
+        list.sort(function (a, b) { return a.rank - b.rank || a.ms - b.ms; });
+        rankCache.set(host, { list: list, expiresAt: Date.now() + DOH_TTL });
+        if (rankCache.size > 500) rankCache.delete(rankCache.keys().next().value);
         dnsStats.picked++;
-        lastPick = host + ' -> ' + winner.ip + ' (' + (winner.rank === 0 ? 'TLS ' : 'TCP ') + winner.ms + 'ms/' + cand.length + ')';
-        const rec = { ip: winner.ip, family: net.isIPv6(winner.ip) ? 6 : 4, expiresAt: Date.now() + DOH_TTL, via: 'pick', rtt: winner.ms };
-        ipCache.set(host, rec);
-        if (ipCache.size > 500) ipCache.delete(ipCache.keys().next().value);
-        cb(null, rec);
+        lastPick = host + ' -> ' + list[0].ip + ' (' + (list[0].rank === 0 ? 'TLS ' : 'TCP ') + list[0].ms + 'ms/' + cand.length + ')';
+        cb(null, { ip: list[0].ip, family: net.isIPv6(list[0].ip) ? 6 : 4, via: 'pick', rtt: list[0].ms });
       });
     });
   }
@@ -414,6 +420,32 @@ function requestUpstream(url, headers, onResponse, onError, redirects, noReferer
   return req;
 }
 
+/*
+ * 上游流异常收尾：源站中途 RST 时 pipe 不会关闭下游，浏览器会一直转圈。
+ * 统一在 error / aborted / 未完整结束的 close 时收尾（未发头则回 502）。
+ */
+function guardUpstream(up, res) {
+  let settled = false;
+  function done() {
+    if (settled) return;
+    settled = true;
+    if (!res.headersSent) {
+      if (process.env.GW_LOG === '1') console.log('[gw] upstream cut -> 502');
+      try { res.writeHead(502, { 'Content-Type': 'text/plain; charset=utf-8' }); } catch (e) {}
+      try { res.end(); } catch (e) {}
+      return;
+    }
+    // 已经发过头且声明了 Content-Length：礼貌 end 会让客户端一直等剩余字节，必须直接断链
+    if (process.env.GW_LOG === '1') console.log('[gw] upstream cut -> destroy');
+    try { res.destroy(); } catch (e) {}
+  }
+  res.on('error', function () {});   // destroy 后 pipe 仍可能写，吞掉即可
+  up.once('error', done);
+  up.once('aborted', done);
+  up.once('close', function () { if (!up.complete) done(); });
+  return function markOk() { settled = true; };
+}
+
 /* ---------------- 播放列表改写 ---------------- */
 function rewritePlaylist(body, baseUrl, plKey) {
   // 已改写过（短链）就不再处理
@@ -490,6 +522,9 @@ function rewritePlaylist(body, baseUrl, plKey) {
 /* ---------------- 图片缓存（海报） ---------------- */
 const IMG_RE = /\.(jpe?g|png|webp|gif|avif|bmp)(\?|$)/i;
 
+const imgInflight = new Map();   // file -> [重入回调]
+const imgFailed = new Map();     // file -> 失败截止时间（短负缓存，避免同图并发风暴）
+
 function serveImage(req, res, url) {
   const file = segFileName(url);
   const full = path.join(CACHE_DIR, file);
@@ -508,14 +543,43 @@ function serveImage(req, res, url) {
     return;
   }
 
+  const failUntil = imgFailed.get(file);
+  if (failUntil && failUntil > Date.now()) {
+    res.writeHead(502, { 'Content-Type': 'text/plain; charset=utf-8' });
+    res.end('image unavailable');
+    return;
+  }
+
+  // 同一张图并发请求只回源一次：其余等首个请求落盘后重新走缓存
+  const waiters = imgInflight.get(file);
+  if (waiters) {
+    waiters.push(function () { serveImage(req, res, url); });
+    return;
+  }
+  imgInflight.set(file, []);
+  let released = false;
+  function release(ok) {
+    if (released) return;
+    released = true;
+    if (!ok) imgFailed.set(file, Date.now() + 10000);
+    if (imgFailed.size > 500) imgFailed.delete(imgFailed.keys().next().value);
+    const list = imgInflight.get(file) || [];
+    imgInflight.delete(file);
+    list.forEach(function (fn) { try { fn(); } catch (e) {} });
+  }
+  // 兜底：任何收尾路径都释放等待者，避免把并发请求永久挂住
+  res.once('close', function () {
+    setTimeout(function () { release(cacheIndex.has(file) && fs.existsSync(full)); }, 30);
+  });
+
   // 配了云端代取就先走云端（校园网直连图床通常不通，先直连会白等 10 秒）
   if (CLOUD_BASE && CLOUD_PASSWORD) {
-    return serveImageViaCloud(req, res, url);
+    return serveImageViaCloud(req, res, url, release);
   }
-  serveImageDirect(req, res, url);
+  serveImageDirect(req, res, url, release);
 }
 
-function serveImageDirect(req, res, url) {
+function serveImageDirect(req, res, url, release) {
   const file = segFileName(url);
   const full = path.join(CACHE_DIR, file);
 
@@ -529,6 +593,7 @@ function serveImageDirect(req, res, url) {
         return proxyToNext(req, res);
       }
       res.writeHead(up.statusCode || 502, { 'Content-Type': up.headers['content-type'] || 'text/plain; charset=utf-8' });
+      guardUpstream(up, res);
       up.pipe(res);
       return;
     }
@@ -542,7 +607,7 @@ function serveImageDirect(req, res, url) {
     if (up.headers['content-length']) headersOut['Content-Length'] = up.headers['content-length'];
     res.writeHead(200, headersOut);
 
-    let tmp = full + '.' + process.pid + '.tmp';
+    const tmp = full + '.' + process.pid + '.' + crypto.randomBytes(4).toString('hex') + '.tmp';
     let ws = null;
     let size = 0;
     try {
@@ -564,22 +629,25 @@ function serveImageDirect(req, res, url) {
           cacheBytes += size;
           evictIfNeeded();
         } catch (e) {}
+        release(true);
       });
     });
+    guardUpstream(up, res);
     up.pipe(res);
   }, function (err) {
     // 网络层已经判死（DNS/握手/建连），再交给 Next 只会再等一遍，直接 502 让前端更快切源
     if (process.env.GW_LOG === '1') console.log('[gw] img direct fail ' + url.slice(0, 100) + ' :: ' + (err && err.message));
+    release(false);
     if (!res.headersSent) { res.writeHead(502, { 'Content-Type': 'text/plain; charset=utf-8' }); res.end('image unavailable'); }
   }, 0, true);
 }
 
 /* 由云端代为取图（校园网到图床不通时） */
-function serveImageViaCloud(req, res, url) {
+function serveImageViaCloud(req, res, url, release) {
   fetchViaCloud(url, function (up) {
     if (up.statusCode !== 200) {
       up.resume();
-      if (!res.headersSent) serveImageDirect(req, res, url);
+      if (!res.headersSent) serveImageDirect(req, res, url, release);
       return;
     }
     stats.cloudImg++;
@@ -594,7 +662,7 @@ function serveImageViaCloud(req, res, url) {
 
     const file = segFileName(url);
     const full = path.join(CACHE_DIR, file);
-    let tmp = full + '.' + process.pid + '.tmp';
+    const tmp = full + '.' + process.pid + '.' + crypto.randomBytes(4).toString('hex') + '.tmp';
     let ws = null;
     let size = 0;
     try {
@@ -616,11 +684,13 @@ function serveImageViaCloud(req, res, url) {
           cacheBytes += size;
           evictIfNeeded();
         } catch (e) {}
+        release(true);
       });
     });
+    guardUpstream(up, res);
     up.pipe(res);
   }, function () {
-    if (!res.headersSent) serveImageDirect(req, res, url);   // 云端也失败 → 再试直连
+    if (!res.headersSent) serveImageDirect(req, res, url, release);   // 云端也失败 → 再试直连
   });
 }
 
@@ -653,6 +723,7 @@ function serveNestedPlaylist(req, res, url) {
       return;
     }
     const ct = up.headers['content-type'] || 'application/vnd.apple.mpegurl';
+    guardUpstream(up, res);
     up.setEncoding('utf8');
     up.on('data', function (chunk) {
       if (tooBig) return;
@@ -737,6 +808,7 @@ function passthroughRange(req, res, url) {
     if (up.headers['content-range']) out['Content-Range'] = up.headers['content-range'];
     if (up.headers['accept-ranges']) out['Accept-Ranges'] = up.headers['accept-ranges'];
     res.writeHead(up.statusCode, out);
+    guardUpstream(up, res);
     up.pipe(res);
   }, function () {
     if (!res.headersSent) { res.writeHead(502); res.end(); }
@@ -996,6 +1068,7 @@ function handlePlaylist(req, res, decoded, u) {
       return;
     }
     const ct = ur.headers['content-type'] || 'application/vnd.apple.mpegurl';
+    guardUpstream(ur, res);
     ur.setEncoding('utf8');
     ur.on('data', function (chunk) {
       if (tooBig) return;
@@ -1044,6 +1117,57 @@ function sendPlaylist(req, res, body, ct, tag) {
   }
 }
 
+/* ---------------- 图片代理的鉴权与内网隔离 ---------------- */
+const SESSION_COOKIE = 'ltv_session';
+let sessionSecretCache = '';
+
+// 与 Next 侧同一套算法：hmac-sha256(过期时间, PROXY_SECRET 或 sha256(PASSWORD+salt))
+function sessionSecret() {
+  if (!sessionSecretCache) {
+    const pw = process.env.PASSWORD || '';
+    sessionSecretCache = process.env.PROXY_SECRET ||
+      crypto.createHash('sha256').update(pw + ':libretv::session-salt').digest('hex');
+  }
+  return sessionSecretCache;
+}
+
+function hasSession(req) {
+  if (!process.env.PASSWORD) return true;   // 未设置密码时不鉴权，与上游保持一致
+  const raw = String(req.headers.cookie || '');
+  const m = new RegExp('(?:^|;\\s*)' + SESSION_COOKIE + '=([^;]+)').exec(raw);
+  if (!m) return false;
+  let token;
+  try { token = decodeURIComponent(m[1]); } catch (e) { return false; }
+  const dot = token.lastIndexOf('.');
+  if (dot <= 0) return false;
+  const exp = token.slice(0, dot);
+  const sig = token.slice(dot + 1);
+  const want = crypto.createHmac('sha256', sessionSecret()).update(exp).digest('hex');
+  try {
+    if (sig.length !== want.length) return false;
+    if (!crypto.timingSafeEqual(Buffer.from(sig), Buffer.from(want))) return false;
+  } catch (e) { return false; }
+  const n = parseInt(exp, 10);
+  return Number.isFinite(n) && Date.now() < n;
+}
+
+// 图片代理只允许公网目标，避免被当成内网探针；确有需要可设 IMG_ALLOW_PRIVATE=1
+const IMG_ALLOW_PRIVATE = process.env.IMG_ALLOW_PRIVATE === '1';
+
+function isPrivateHost(host) {
+  const h = String(host || '').toLowerCase().replace(/^\[|\]$/g, '');
+  if (!h) return true;
+  if (h === 'localhost' || h === '::1') return true;
+  if (net.isIP(h)) {
+    if (h.indexOf('127.') === 0 || h === '0.0.0.0') return true;
+    if (h.indexOf('10.') === 0 || h.indexOf('192.168.') === 0 || h.indexOf('169.254.') === 0) return true;
+    if (/^172\.(1[6-9]|2\d|3[01])\./.test(h)) return true;
+    if (h.indexOf(':') >= 0) return true;   // IPv6 一律不放行
+    return false;
+  }
+  return false;
+}
+
 function createServer() {
   return http.createServer(function (req, res) {
     let u;
@@ -1079,7 +1203,7 @@ function createServer() {
         },
         cloud: { base: CLOUD_BASE || '(未配置)', sharecode: !!CLOUD_SHARECODE, password: !!CLOUD_PASSWORD, loggedIn: !!cloudCookie, imgViaCloud: stats.cloudImg },
         dns: {
-          doh: DOH_ENABLED ? DOH_URL : '(已关闭)', hosts: ipCache.size, resolved: dohCache.size,
+          doh: DOH_ENABLED ? DOH_URL : '(已关闭)', hosts: rankCache.size, resolved: dohCache.size,
           ok: dnsStats.dohOk, fail: dnsStats.dohFail, picked: dnsStats.picked,
           probeFail: dnsStats.probeFail, fallback: dnsStats.fallback, banned: dnsStats.banned, last: lastPick || '-'
         }
@@ -1093,7 +1217,27 @@ function createServer() {
     if (u.pathname.indexOf('/api/proxy') === 0) {
       decoded = u.searchParams.get('url') || '';
     }
-    if (decoded && IMG_RE.test(decoded)) return serveImage(req, res, decoded);
+    if (decoded && IMG_RE.test(decoded)) {
+      // 图片代理等同于对外抓取，必须带登录态，且不允许指向内网
+      if (!hasSession(req)) {
+        res.writeHead(401, { 'Content-Type': 'application/json; charset=utf-8' });
+        res.end('{"error":"未登录"}');
+        return;
+      }
+      let target = null;
+      try { target = new URL(decoded); } catch (e) {}
+      if (!target || (target.protocol !== 'http:' && target.protocol !== 'https:')) {
+        res.writeHead(400, { 'Content-Type': 'text/plain; charset=utf-8' });
+        res.end('bad image url');
+        return;
+      }
+      if (!IMG_ALLOW_PRIVATE && isPrivateHost(target.hostname)) {
+        res.writeHead(403, { 'Content-Type': 'text/plain; charset=utf-8' });
+        res.end('private host not allowed');
+        return;
+      }
+      return serveImage(req, res, decoded);
+    }
     const pl = isPlaylistRequest(u.pathname, decoded);
     if (pl) return handlePlaylist(req, res, decoded, u);
 
@@ -1111,7 +1255,8 @@ function waitForInternal(cb, tries) {
     if (n > 100) { cb(false); return; }
     setTimeout(function () { waitForInternal(cb, n + 1); }, 150);
   });
-  sock.on('timeout', function () { sock.destroy(); });
+  // 超时同样要重试：destroy() 不触发 error，否则回调永不执行、网关永远不 listen
+  sock.on('timeout', function () { sock.destroy(new Error('internal probe timeout')); });
   sock.end();
 }
 

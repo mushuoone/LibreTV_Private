@@ -264,10 +264,13 @@ localStorage.setItem('ltv-test-only', '0');            // 0 = 搜索/详情测�
 | `DOH_ENABLE` | 开 | 设为 `0` 关闭网关内置 DoH 解析（回落到系统 DNS） |
 | `DOH_URL` | `https://223.5.5.5/resolve` | DoH 解析服务地址 |
 | `DOH_TIMEOUT_MS` | `1200` | 单次 DoH 查询超时 |
-| `DOH_MAX_IPS` | `4` | 每个域名最多并发探测的 IP 数，取握手最快的一个 |
-| `IP_PROBE_TIMEOUT_MS` | `1200` | 单个 IP 的 TCP 443 握手预算 |
-| `DOH_TTL_MS` | `600000` | DoH 结果缓存时长（10 分钟） |
-| `UPSTREAM_CONNECT_TIMEOUT_MS` | `1500` | 回源建连预算；超时即判死换下一个源 |
+| `DOH_MAX_IPS` | `6` | 每个域名最多并发探测的 IP 数（系统 DNS + DoH 结果一起排名） |
+| `IP_PROBE_TIMEOUT_MS` | `2000` | 单个 IP 的 TLS/TCP 443 探测预算 |
+| `DOH_TTL_MS` | `600000` | DoH 结果与 IP 排名缓存时长（10 分钟） |
+| `UPSTREAM_CONNECT_TIMEOUT_MS` | `2500` | 回源建连（含 TLS 握手）预算；超时即判死换下一个 IP/源 |
+| `IP_RETRY_MAX` | `2` | 建连失败时换 IP 重试的次数 |
+| `IP_BAN_MS` | `300000` | 失败 IP 的拉黑时长（5 分钟） |
+| `IMG_ALLOW_PRIVATE` | 关 | 图片代理默认禁止指向内网/回环地址（防 SSRF）；确有需要设 `1` 放开 |
 | `GW_LOG` | 关 | 设为 `1` 打印网关访问日志（`/api/proxy`、`/api/seg`） |
 
 ---
@@ -286,7 +289,22 @@ public/ltv-play-metrics.js     📈 播放流畅度度量与面板
 public/ltv-source-guard.js     🛡️ 测试超时自动停用 + 播放卡顿自动换源
 run-server.bat / *.vbs         本机启动脚本（Windows）
 使用说明-iPad与题材筛选.md      面向使用者的操作说明与数据源规则
+docs/Jellyfin接入方案.md        🎞️ 自有片库接入设计与 M1 清单
+docs/云盘源与TVBox接口路线评估.md 🧭 云盘源 / TVBox 接口为何不接入（含替代路线）
 ```
+
+---
+
+## 🧭 云盘 / TVBox 接口路线（评估后不接入）
+
+社区常见的"唐门系"TVBox 仓（`aiwex.json` / `wex.json` / `newwex.json`）和 Miraplay / HawkPlayer / 猫爪 / FantaPlayer 的 `index.js.md5` 插件入口，评估结论是**不接入**，理由三条：
+
+- 🧱 **架构不兼容**：云盘站点靠 TVBox 客户端的 Spider 运行时完成"用你的网盘 cookie 转存 → 换带签名的直链"，本项目没有这层运行时；硬接等于再养一套网盘账号中心 + 转存队列。
+- 💾 **网关收益归零**：直链带时效签名，`.seg-cache` 会只涨不命中（README 上文已验证过这种形态）。
+- ⚖️ **风险不对等**：内容未授权、公共接口可下发可执行代码、转存吃你自己的账号和配额。
+
+详细链路拆解、实测判断标准与替代方案见 [云盘源与TVBox接口路线评估](file:///d:/Libretv/docs/云盘源与TVBox接口路线评估.md)。
+想在家里电视上看网盘内容，走 `docs/Jellyfin接入方案.md` + Alist 挂**自有**网盘，而不是转存他人分享。
 
 ---
 
