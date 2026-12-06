@@ -35,7 +35,7 @@
   ];
   var CLASS_KEY = 'ltv-lib-class-v1';
   var PREF_KEY = 'ltv-lib-pref-v1';
-  var CACHE_PREFIX = 'ltv-lib-cache-v1:';
+  var CACHE_PREFIX = 'ltv-lib-cache-v2:';
   var CLASS_TTL = 12 * 3600 * 1000;
   var CACHE_TTL = 5 * 60 * 1000;
   var CACHE_MAX = 240;
@@ -51,6 +51,22 @@
   var pool = [];
   var byName = {};
   var cursor = {};
+  // sourceKey -> 'list' | 'video'（该源 ac=list 是否带封面），持久化，下次进站直接按对的接口拉
+  var MODE_KEY = 'ltv-lib-srcmode-v1';
+  var srcMode = (function () {
+    try { return JSON.parse(localStorage.getItem(MODE_KEY) || '{}') || {}; } catch (e) { return {}; }
+  })();
+  function saveMode() {
+    try { localStorage.setItem(MODE_KEY, JSON.stringify(srcMode)); } catch (e) {}
+    // 源接口模式变了，之前的缓存里可能全是无封面条目，直接丢弃
+    cacheMem = {};
+    try {
+      for (var i = sessionStorage.length - 1; i >= 0; i--) {
+        var k = sessionStorage.key(i);
+        if (k && k.indexOf(CACHE_PREFIX) === 0) sessionStorage.removeItem(k);
+      }
+    } catch (e) {}
+  }
   var rr = {};
   var exhausted = false;
   var loading = false;
@@ -406,13 +422,37 @@
     var tasks = sources.map(function (src) {
       var q = nextQuery(src);
       if (!q) return Promise.resolve();
-      var qs = 'ac=list&pg=' + q.pg;
+      // 封面优先：统一用 ac=videolist（实测部分源 ac=list 完全不返回 vod_pic，Feifan 0/20）
+      var mode = 'video';
+      var qs = 'ac=videolist&pg=' + q.pg;
       if (q.id != null) qs += '&t=' + encodeURIComponent(q.id);
       return apiGet(withParams(src.url, qs), 15000).then(function (j) {
         if (my !== token) return;
         var list = j && Array.isArray(j.list) ? j.list : [];
         var added = 0;
-        for (var i = 0; i < list.length; i++) if (absorb(list[i], src)) added++;
+        var withPic = 0;
+        for (var i = 0; i < list.length; i++) {
+          if (list[i] && list[i].vod_pic) withPic++;
+          if (absorb(list[i], src)) added++;
+        }
+        if (mode === 'list' && list.length >= 8 && withPic / list.length < 0.3) {
+          srcMode[src.key] = 'video';
+          saveMode();
+          note('PIC-FALLBACK', src.name + ' 列表无封面，切 ac=videolist');
+          // 回填已在池中的条目封面（同名片命中后会补 pic）
+          for (var p = 1; p <= 2; p++) {
+            (function (page) {
+              var qs2 = 'ac=videolist&pg=' + page;
+              if (q.id != null) qs2 += '&t=' + encodeURIComponent(q.id);
+              apiGet(withParams(src.url, qs2), 15000).then(function (jj) {
+                if (my !== token) return;
+                var l2 = jj && Array.isArray(jj.list) ? jj.list : [];
+                for (var k = 0; k < l2.length; k++) absorb(l2[k], src);
+                if (onProgress) onProgress();
+              }, function () {});
+            })(p);
+          }
+        }
         got += added;
         if (added && onProgress) onProgress();
       }, function () {
@@ -829,6 +869,11 @@
     if (statusEl) statusEl.textContent = txt || '';
   }
 
+  function imgSrc(url) {
+    // 海报统一走本站代理：校园网直连图床多半不通，代理层会走云端代取 + 磁盘缓存
+    return url ? "/api/proxy?url=" + encodeURIComponent(url) : "";
+  }
+
   function posterNode(item) {
     var box = document.createElement('div');
     box.className = 'ltv-lib-poster';
@@ -837,7 +882,7 @@
       img.loading = 'lazy';
       img.decoding = 'async';
       img.alt = item.name;
-      img.src = item.pic;
+      img.src = imgSrc(item.pic);
       img.addEventListener('error', function () {
         if (img.parentNode) img.parentNode.removeChild(img);
         var ph = document.createElement('div');
@@ -920,7 +965,7 @@
     po.className = 'ltv-sheet-poster';
     if (item.pic) {
       var im = document.createElement('img');
-      im.src = item.pic;
+      im.src = imgSrc(item.pic);
       im.alt = item.name;
       po.appendChild(im);
     } else {

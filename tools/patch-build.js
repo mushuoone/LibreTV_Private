@@ -15,11 +15,13 @@ const path = require('path');
 
 const ROOT = path.resolve(__dirname, '..');
 const SCRIPTS = [
+  'ltv-play-route.js',
   'ltv-category-filter.js',
   'ltv-library-browse.js',
-  'ltv-play-metrics.js'
+  'ltv-play-metrics.js',
+  'ltv-source-guard.js'
 ];
-const VERSION = 'v=3';   // 改这些注入脚本后递增，避免浏览器缓存旧文件
+const VERSION = 'v=12'   // 改这些注入脚本后递增，避免浏览器缓存旧文件
 
 function patchHtml(rel) {
   const file = path.join(ROOT, rel);
